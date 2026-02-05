@@ -306,7 +306,7 @@ Este proyecto es de código abierto. Úsalo libremente para tus proyectos.
 
 ## Contacto
 
-Desarrollado por Kevin - Data Tech Lead
+Desarrollado por Kevin Lopez Escobar
 
 ---
 
