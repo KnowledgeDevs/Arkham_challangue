@@ -1,0 +1,203 @@
+================================================================================
+  NOTAS: CONTRATOS DE DATOS - EIA Nuclear Outages Pipeline
+  Proyecto: Arkham Challenge
+  Fecha: 2026-02-05
+================================================================================
+
+1. RESUMEN GENERAL
+--------------------------------------------------------------------------------
+Pipeline ETL que extrae datos de cortes nucleares de EE.UU. desde la API de la
+EIA (Energy Information Administration), los procesa en memoria con pandas y los
+persiste en dos formatos: Parquet (analisis) y Delta Lake (transaccional/ACID).
+
+
+2. CONTRATO DE DATOS: ORIGEN (API EIA)
+--------------------------------------------------------------------------------
+Endpoint:
+  GET https://api.eia.gov/v2/nuclear-outages/us-nuclear-outages/data/
+
+Autenticacion:
+  - Clave API via variable de entorno EIA_API_KEY
+  - Se envia como query parameter 'api_key'
+
+Parametros de solicitud:
+  api_key        : str          -> clave de autenticacion
+  frequency      : str          -> 'daily' | 'monthly'
+  data[0]        : 'capacity'   -> capacidad nuclear total (MW)
+  data[1]        : 'outage'     -> capacidad fuera de servicio (MW)
+  data[2]        : 'percentOutage' -> porcentaje fuera de servicio
+  start          : 'YYYY-MM-DD' -> fecha inicio (opcional)
+  end            : 'YYYY-MM-DD' -> fecha fin (opcional)
+  offset         : int          -> desplazamiento para paginacion
+  length         : int          -> registros por pagina (max 5000)
+  sort[0][column]: 'period'     -> campo de ordenamiento
+  sort[0][direction]: 'desc'    -> direccion de ordenamiento
+
+Estructura de respuesta JSON:
+  response.total        : int    -> total de registros disponibles
+  response.data[]       : array  -> arreglo de registros
+    .period             : string -> fecha del reporte (YYYY-MM-DD)
+    .capacity           : string -> capacidad total (MW) como texto
+    .outage             : string -> capacidad en corte (MW) como texto
+    .percentOutage      : string -> porcentaje de corte como texto
+    .capacity-units     : string -> siempre "megawatts"
+    .outage-units       : string -> siempre "megawatts"
+    .percentOutage-units: string -> siempre "percent"
+
+Limites de la API:
+  - 1,000 solicitudes/hora
+  - 10,000 solicitudes/dia
+  - 5,000 registros/solicitud (limite duro)
+
+NOTA IMPORTANTE: Todos los campos numericos llegan como STRING desde la API.
+No se hace conversion de tipos en el pipeline; se almacenan tal cual.
+
+
+3. CONTRATO DE DATOS: DESTINO PARQUET
+--------------------------------------------------------------------------------
+Ubicacion:
+  ./data/nuclear_outages_<timestamp>.parquet
+
+Esquema Parquet (7 columnas, todas string):
+  period              : string  -> fecha del reporte
+  capacity            : string  -> capacidad total
+  outage              : string  -> capacidad en corte
+  percentOutage       : string  -> porcentaje de corte
+  capacity-units      : string  -> unidad de capacidad
+  outage-units        : string  -> unidad de corte
+  percentOutage-units : string  -> unidad de porcentaje
+
+Compresion: Snappy (~70% reduccion de tamano)
+Convencion de nombre: nuclear_outages_YYYYMMdd_HHMMSS.parquet
+Particionamiento: Opcional por columnas (ej. year, month)
+
+Tamano tipico: ~130 KB por archivo con ~6,975 filas
+
+
+4. CONTRATO DE DATOS: DESTINO DELTA LAKE
+--------------------------------------------------------------------------------
+Ubicacion:
+  ./data/nuclear_outages_delta/
+
+Esquema Delta (identico al Parquet):
+  period              : string
+  capacity            : string
+  outage              : string
+  percentOutage       : string
+  capacity-units      : string
+  outage-units        : string
+  percentOutage-units : string
+
+Modos de escritura soportados:
+  - "error"     -> falla si la tabla ya existe
+  - "append"    -> agrega registros a la tabla existente
+  - "overwrite" -> reemplaza todo el contenido
+  - "ignore"    -> no hace nada si ya existe
+
+Caracteristicas:
+  - Transacciones ACID con log de versiones (_delta_log/)
+  - Soporte para time-travel (consulta versiones anteriores)
+  - Particionamiento opcional por columnas
+
+
+5. LOGICA CLAVE DEL PIPELINE (eia_nuclear_pipeline.py)
+--------------------------------------------------------------------------------
+
+a) Inicializacion (__init__):
+   - Valida que exista la API key (desde .env o parametro)
+   - Crea directorio de salida si no existe
+   - Inicializa sesion HTTP con reintentos automaticos
+
+b) Sesion con reintentos (_create_session_with_retries):
+   - Reintenta en codigos HTTP: 429, 500, 502, 503, 504
+   - Backoff exponencial: 1s -> 2s -> 4s (3 intentos max)
+   - Timeout por solicitud: 30 segundos
+
+c) Extraccion con paginacion (fetch_nuclear_outages):
+   - Restriccion de memoria: max 10,000 filas por ejecucion
+   - Tamano de pagina: 5,000 registros por llamada API
+   - Bucle principal:
+       while total_obtenidos < max_filas:
+         solicitar lote con offset actual
+         agregar datos al acumulador
+         actualizar offset y contador
+         si ya no hay mas datos: salir
+   - Si la API falla a mitad de paginacion, retorna los datos parciales
+
+d) Guardado Parquet (save_to_parquet):
+   - Convierte DataFrame -> PyArrow Table
+   - Si hay columnas de particion: escribe como dataset particionado
+   - Si no: escribe archivo unico con compresion Snappy
+   - Genera nombre con timestamp si no se especifica
+
+e) Guardado Delta (save_to_delta):
+   - Escribe DataFrame en formato Delta Lake
+   - Soporta 4 modos: error, append, overwrite, ignore
+   - Registra cada operacion en el log de transacciones
+
+f) Analisis (analyze_outages):
+   - Calcula: total registros, rango de fechas, uso de memoria
+   - Cuenta nulos por columna
+   - Genera estadisticas descriptivas de columnas numericas
+
+g) Consultas (query_data):
+   - Filtra por valores exactos o listas (operador IN)
+   - Selecciona columnas especificas
+   - Retorna DataFrame filtrado
+
+
+6. MAPEO ORIGEN -> DESTINO
+--------------------------------------------------------------------------------
+
+  API EIA (JSON)              Parquet / Delta Lake
+  ----------------------      ----------------------
+  response.data[].period  --> period              (string -> string)
+  response.data[].capacity -> capacity            (string -> string)
+  response.data[].outage  --> outage              (string -> string)
+  response.data[].percentOutage -> percentOutage  (string -> string)
+  response.data[].capacity-units -> capacity-units (string -> string)
+  response.data[].outage-units   -> outage-units   (string -> string)
+  response.data[].percentOutage-units -> percentOutage-units (string -> string)
+
+  TRANSFORMACIONES: Ninguna. Los datos se almacenan tal cual llegan de la API.
+  Los 7 campos se transfieren 1:1 sin conversion de tipos ni transformacion.
+
+
+7. FLUJO DE DATOS SIMPLIFICADO
+--------------------------------------------------------------------------------
+
+  [API EIA] --HTTP/JSON--> [fetch_nuclear_outages()]
+                                    |
+                              pd.DataFrame (en memoria)
+                                    |
+                 +------------------+------------------+
+                 |                                     |
+         save_to_parquet()                    save_to_delta()
+                 |                                     |
+         archivo .parquet                     tabla Delta Lake
+         (compresion Snappy)                  (log transaccional)
+
+
+8. VALIDACIONES Y MANEJO DE ERRORES
+--------------------------------------------------------------------------------
+  - API key ausente         -> ValueError al inicializar
+  - Respuesta sin 'data'   -> log de error, interrumpe bucle
+  - Error de red            -> reintento automatico (3 intentos)
+  - Timeout HTTP            -> reintento con backoff exponencial
+  - JSON invalido           -> log de error, interrumpe bucle
+  - DataFrame vacio         -> ValueError al intentar guardar
+  - Respuesta parcial       -> retorna datos obtenidos hasta el fallo
+
+
+9. ARCHIVOS DEL PROYECTO
+--------------------------------------------------------------------------------
+  eia_nuclear_pipeline.py  -> Clase principal del pipeline ETL (425 lineas)
+  examples.py              -> 9 ejemplos de uso completos (363 lineas)
+  query_delta_table.py     -> Utilidad para inspeccionar tabla Delta (51 lineas)
+  .env                     -> Configuracion con API key
+  README.md                -> Documentacion del proyecto
+  API_REFERENCE.md         -> Especificacion de la API EIA
+
+================================================================================
+  FIN DE NOTAS
+================================================================================

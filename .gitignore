@@ -1,0 +1,15 @@
+# Environment
+.env
+.venv/
+
+# Data files
+data/
+*.parquet
+
+# macOS
+.DS_Store
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
